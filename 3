@@ -1,0 +1,1021 @@
+---
+
+## `cli/internal/cli/experience.go`
+
+```go
+package cli
+
+import (
+	"flag"
+	"fmt"
+	"strings"
+)
+
+func runExperience(rt *Runtime, args []string) error {
+	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" || hasHelp(args[1:]) {
+		experienceHelp()
+		return nil
+	}
+	switch args[0] {
+	case "search":
+		return runExperienceSearch(rt, args[1:])
+	case "upload":
+		return runExperienceUpload(rt, args[1:])
+	default:
+		return fmt.Errorf("未知 experience 子命令: %s", args[0])
+	}
+}
+
+func runExperienceSearch(rt *Runtime, args []string) error {
+	fs := newFS("experience search")
+	var query, caller, scene, source, userID, departments, products, searchField string
+	var page, pageSize int
+	fs.StringVar(&query, "query", "", "查询文本")
+	fs.StringVar(&searchField, "search_field", "all", "检索字段，可选 all / title / summary / experience / rag_search_text，默认 all；支持逗号分隔多字段（如 title,summary），多字段时不能包含 all")
+	fs.StringVar(&caller, "caller_id", "", "可选：校验登录调用者工号，不能覆盖会话身份")
+	fs.StringVar(&scene, "scene", "ALL", "场景名称")
+	fs.StringVar(&source, "source", "web", "请求来源")
+	fs.StringVar(&userID, "user_id", "", "按贡献者工号过滤的经验，未指定则检索所有用户的经验")
+	fs.StringVar(&departments, "departments", "", "部门名称，逗号分隔")
+	fs.StringVar(&products, "products", "", "产品名称，逗号分隔")
+	fs.IntVar(&page, "page", 1, "页码")
+	fs.IntVar(&pageSize, "page_size", 5, "每页数量")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if err := required("query", query); err != nil {
+		return err
+	}
+	if page <= 0 || pageSize <= 0 {
+		return fmt.Errorf("--page / --page_size 必须为正整数")
+	}
+	caller, err := rt.callerID(caller)
+	if err != nil {
+		return err
+	}
+	scene = strings.TrimSpace(scene)
+	if scene == "" {
+		scene = "ALL"
+	}
+	source = strings.TrimSpace(source)
+	if source == "" {
+		source = "web"
+	}
+	searchField = strings.TrimSpace(searchField)
+	if searchField == "" {
+		searchField = "all"
+	}
+	body := map[string]interface{}{
+		"user_id":      strings.TrimSpace(userID),
+		"caller_id":    caller,
+		"page":         page,
+		"page_size":    pageSize,
+		"source":       source,
+		"title":        query,
+		"search_field": searchField,
+		"scene":        scene,
+	}
+	if departments != "" {
+		body["dept"] = scalarOrArray(csvList(departments))
+	}
+	if products != "" {
+		body["products"] = scalarOrArray(csvList(products))
+	}
+	resp, payload, err := rt.doJSON("POST", rt.ChatServer+"/experience/search", body, true)
+	if err != nil {
+		return emitReqErr(err)
+	}
+	if err := backendOK(resp, payload); err != nil {
+		return emitBackendErr(err, payload)
+	}
+	success(requestID(), payload)
+	return nil
+}
+
+func runExperienceUpload(rt *Runtime, args []string) error {
+	fs := newFS("experience upload")
+	var scene, sceneID, title, summary, experience, docID, rag, productLine, pdu, productID, version, feature, caller string
+	fs.StringVar(&scene, "scene", "", "场景名称")
+	fs.StringVar(&sceneID, "scene_id", "", "场景 ID")
+	fs.StringVar(&title, "title", "", "标题")
+	fs.StringVar(&summary, "summary", "", "摘要")
+	fs.StringVar(&experience, "experience", "", "经验内容")
+	fs.StringVar(&docID, "doc_id", "", "文档 ID")
+	fs.StringVar(&rag, "rag_search_text", "", "补充检索文本")
+	fs.StringVar(&productLine, "product_line_name", "", "产品线名称")
+	fs.StringVar(&pdu, "pdu_name", "", "PDU 名称")
+	fs.StringVar(&productID, "product_id", "", "产品 ID")
+	fs.StringVar(&version, "version_name", "", "版本")
+	fs.StringVar(&feature, "feature", "", "特性")
+	fs.StringVar(&caller, "caller_id", "", "可选：校验登录调用者工号，不能覆盖会话身份")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	for n, v := range map[string]string{"scene": scene, "scene_id": sceneID, "title": title, "summary": summary, "experience": experience} {
+		if err := required(n, v); err != nil {
+			return err
+		}
+	}
+	uid, err := rt.callerID(caller)
+	if err != nil {
+		return err
+	}
+	// Preserve the upload API's existing author field. CLI --user_id is reserved for search filters.
+	body := map[string]interface{}{"scene": scene, "scene_id": sceneID, "title": title, "summary": summary, "experience": experience, "user_id": uid}
+	if docID != "" {
+		body["doc_id"] = docID
+	}
+	if rag != "" {
+		body["rag_search_text"] = rag
+	}
+	product := map[string]interface{}{}
+	if productLine != "" {
+		product["product_line_name"] = productLine
+	}
+	if pdu != "" {
+		product["pdu_name"] = pdu
+	}
+	if productID != "" {
+		product["product_id"] = productID
+	}
+	if version != "" {
+		product["version_name"] = version
+	}
+	if feature != "" {
+		product["feature"] = feature
+	}
+	if len(product) > 0 {
+		body["product"] = product
+	}
+	resp, payload, err := rt.doJSON("POST", strings.TrimRight(rt.ChatServer, "/")+"/experience/experience_add", body, true)
+	if err != nil {
+		return emitReqErr(err)
+	}
+	if err := backendOK(resp, payload); err != nil {
+		return emitBackendErr(err, payload)
+	}
+	success(requestID(), payload)
+	return nil
+}
+
+func scalarOrArray(v []string) interface{} {
+	if len(v) == 1 {
+		return v[0]
+	}
+	return v
+}
+func flagWasSet(fs *flag.FlagSet, name string) bool {
+	found := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == name {
+			found = true
+		}
+	})
+	return found
+}
+
+func experienceHelp() {
+	plainHelp(`用法:
+  coreinsight-cli experience search --query <文本> [--search_field all|title|summary|experience|rag_search_text] [--user_id <工号>] [--caller_id <工号>] [--scene ALL] [--departments <部门,逗号分隔>] [--products <产品,逗号分隔>] [--page 1] [--page_size 5]
+  coreinsight-cli experience upload --scene <场景> --scene_id <id> --title <标题> --summary <摘要> --experience <内容> [产品字段]
+
+（需先执行 coreinsight-cli auth login --caller_id <工号> 建立会话）
+
+检索时 caller_id 自动取登录会话；--caller_id 仅校验一致性，不能覆盖身份。
+--user_id 指定时仅检索该贡献者的经验，未指定则检索所有用户的经验，不自动填登录工号。
+--search_field 指定检索字段，默认 all（title/summary/experience/rag_search_text 四字段综合检索），
+也可指定 title、summary、experience 或 rag_search_text 进行单字段检索，
+或用逗号分隔指定多个字段（如 title,summary），多字段时不能包含 all。
+--departments 按部门过滤（后端映射 product.pdu_name），--products 按产品名称过滤（映射 product.product_name），
+两者可同时叠加过滤，多个值使用逗号分隔。
+上传作者自动取会话 caller_id，并映射到后端既有 user_id 字段；上传不接受 --user_id。
+`)
+}
+
+var _ = strings.TrimSpace
+```
+
+---
+
+## `cli/internal/cli/http.go`
+
+```go
+package cli
+
+import (
+	"bytes"
+	"crypto/tls"
+	"encoding/json"
+	"fmt"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const defaultAuthServer = "https://login.huawei.com/login1"
+
+// defaultMarketServer 是 agentcenter devUC 浏览器授权登录所在的市场域，
+// 授权页 URL 申请和 token 轮询都挂在这个 baseURL 下。
+const defaultMarketServer = "https://agent.huawei.com"
+
+type Runtime struct {
+	CoreInsightServer string
+	ChatServer        string
+	AuthServer        string
+	MarketServer      string
+	AICommunityServer string
+	CoreHarnessServer string
+	Timeout           time.Duration
+	Debug             bool
+	Session           *Session
+
+	UsageReportTimeout time.Duration
+}
+
+func defaultRuntime() (*Runtime, error) {
+	timeout := 120 * time.Second
+	if v := os.Getenv("COREINSIGHT_TIMEOUT"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n <= 0 {
+			return nil, fmt.Errorf("COREINSIGHT_TIMEOUT 必须是正整数秒")
+		}
+		timeout = time.Duration(n) * time.Second
+	}
+	s, err := loadSession()
+	if err != nil {
+		return nil, err
+	}
+	core := strings.TrimRight(envOr("COREINSIGHT_SERVER", "https://coreinsight.rnd.huawei.com"), "/")
+	return &Runtime{
+		CoreInsightServer: core,
+		ChatServer:        strings.TrimRight(envOr("COREINSIGHT_CHAT_SERVER", core+"/chat"), "/"),
+		AuthServer:        strings.TrimRight(envOr("COREINSIGHT_AUTH_SERVER", defaultAuthServer), "/"),
+		MarketServer:      strings.TrimRight(envOr("COREINSIGHT_MARKET_SERVER", defaultMarketServer), "/"),
+		AICommunityServer: strings.TrimRight(envOr("COREINSIGHT_AI_COMMUNITY_SERVER", "https://aicommunity.coreai.rnd.huawei.com"), "/"),
+		CoreHarnessServer: strings.TrimRight(envOr("COREINSIGHT_CORE_HARNESS_SERVER", "http://coreharness.spec.rnd.huawei.com"), "/"),
+		Timeout:           timeout,
+		Debug:             false,
+		Session:           s,
+
+		UsageReportTimeout: usageReportTimeout(),
+	}, nil
+}
+
+func envOr(k, def string) string {
+	if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+		return v
+	}
+	return def
+}
+
+func (rt *Runtime) httpClient() *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	if transport.TLSClientConfig == nil {
+		transport.TLSClientConfig = &tls.Config{}
+	} else {
+		transport.TLSClientConfig = transport.TLSClientConfig.Clone()
+	}
+	// Internal CoreInsight/AI Community endpoints may use certificates that are not
+	// trusted by the local machine. Per CLI requirements, disable TLS verification
+	// for every outbound HTTPS request made by this client.
+	transport.TLSClientConfig.InsecureSkipVerify = true
+	return &http.Client{Timeout: rt.Timeout, Transport: transport}
+}
+
+func (rt *Runtime) callerID(expected string) (string, error) {
+	if expired, _ := rt.Session.expired(); expired {
+		return "", fmt.Errorf("调用者身份需要有效登录会话，请执行 coreinsight-cli auth login --caller_id <工号>")
+	}
+	id := rt.Session.callerID()
+	if id == "" {
+		return "", fmt.Errorf("当前会话未绑定调用者工号，请执行 coreinsight-cli auth login --caller_id <工号>；--user_id 仅用于检索过滤")
+	}
+	if expected = strings.TrimSpace(expected); expected != "" && expected != id {
+		return "", fmt.Errorf("--caller_id 与登录会话不一致；业务命令不能覆盖调用者身份，请重新登录绑定目标工号")
+	}
+	return id, nil
+}
+
+// addSessionAuth 给业务请求注入鉴权凭证：
+// 优先用 devUC 浏览器登录拿到的 Token（X-Auth-Token 头，与 agentcenter/aimarket-sdk 一致）；
+// 账号密码登录使用 Cookie 头；旧版 Cookie 会话文件仍兼容。
+func (rt *Runtime) addSessionAuth(req *http.Request) {
+	if rt.Session == nil {
+		return
+	}
+	if expired, _ := rt.Session.expired(); expired {
+		return
+	}
+	if rt.Session.Token != "" {
+		req.Header.Set("X-Auth-Token", rt.Session.Token)
+		return
+	}
+	if rt.Session.Cookie != "" {
+		req.Header.Set("Cookie", rt.Session.Cookie)
+	}
+}
+
+func (rt *Runtime) doJSON(method, fullURL string, body interface{}, withSession bool) (*http.Response, interface{}, error) {
+	var reader io.Reader
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			return nil, nil, err
+		}
+		reader = bytes.NewReader(raw)
+		if rt.Debug {
+			fmt.Fprintf(os.Stderr, "[debug] body: %s\n", raw)
+		}
+	}
+	req, err := http.NewRequest(strings.ToUpper(method), fullURL, reader)
+	if err != nil {
+		return nil, nil, err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	req.Header.Set("Accept", "application/json")
+	if withSession {
+		rt.addSessionAuth(req)
+	}
+	if rt.Debug {
+		fmt.Fprintf(os.Stderr, "[debug] %s %s\n", req.Method, fullURL)
+	}
+	// A 301/302/303 must not silently turn an API POST into a GET.
+	// Keep the login client's reference behavior unchanged.
+	client := rt.httpClient()
+	client.CheckRedirect = apiRedirectPolicy
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, nil, requestError(req, err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return resp, nil, requestError(req, err)
+	}
+	var payload interface{}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		payload = nil
+	} else if err := json.Unmarshal(raw, &payload); err != nil {
+		payload = string(raw)
+	}
+	return resp, payload, nil
+}
+
+func (rt *Runtime) doMultipart(fullURL string, query url.Values, fileField, filePath string, withSession bool) (*http.Response, interface{}, error) {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return nil, nil, fmt.Errorf("打开文件失败: %w", err)
+	}
+	defer f.Close()
+
+	var buf bytes.Buffer
+	w := multipart.NewWriter(&buf)
+	part, err := w.CreateFormFile(fileField, filepath.Base(filePath))
+	if err != nil {
+		return nil, nil, err
+	}
+	if _, err := io.Copy(part, f); err != nil {
+		return nil, nil, err
+	}
+	if err := w.Close(); err != nil {
+		return nil, nil, err
+	}
+
+	if len(query) > 0 {
+		fullURL += "?" + query.Encode()
+	}
+	req, err := http.NewRequest(http.MethodPost, fullURL, &buf)
+	if err != nil {
+		return nil, nil, err
+	}
+	req.Header.Set("Content-Type", w.FormDataContentType())
+	req.Header.Set("Accept", "application/json")
+	if withSession {
+		rt.addSessionAuth(req)
+	}
+	if rt.Debug {
+		fmt.Fprintf(os.Stderr, "[debug] POST %s (multipart file=%s)\n", fullURL, filePath)
+	}
+	resp, err := rt.httpClient().Do(req)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return resp, nil, err
+	}
+	var payload interface{}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		payload = string(raw)
+	}
+	return resp, payload, nil
+}
+
+func backendOK(resp *http.Response, payload interface{}) error {
+	if resp == nil {
+		return fmt.Errorf("无 HTTP 响应")
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return httpStatusError(resp)
+	}
+	if m, ok := payload.(map[string]interface{}); ok {
+		if success, exists := m["success"].(bool); exists && !success {
+			return fmt.Errorf("后端 success=false")
+		}
+		if raw, exists := m["code"]; exists {
+			code := 0
+			switch v := raw.(type) {
+			case float64:
+				code = int(v)
+			case string:
+				code, _ = strconv.Atoi(v)
+			}
+			if code != 0 && code != 200 {
+				if msg, _ := m["msg"].(string); msg != "" {
+					return fmt.Errorf("后端错误 %d: %s", code, msg)
+				}
+				return fmt.Errorf("后端错误 code=%d", code)
+			}
+		}
+		if meta, ok := m["meta"].(map[string]interface{}); ok {
+			if okv, exists := meta["success"].(bool); exists && !okv {
+				msg, _ := meta["message"].(string)
+				if msg == "" {
+					msg = "meta.success=false"
+				}
+				return fmt.Errorf("后端错误: %s", msg)
+			}
+		}
+	}
+	return nil
+}
+
+func dataField(payload interface{}) interface{} {
+	if m, ok := payload.(map[string]interface{}); ok {
+		return m["data"]
+	}
+	return nil
+}
+```
+
+---
+
+## `cli/internal/cli/okf.go`
+
+```go
+package cli
+
+import (
+	"archive/zip"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// okfArchiveTimeout 为整仓归档下载预留的超时。归档由 CodeHub 服务端实时生成，
+// 对大仓可能远超普通接口的默认超时，这里取一个不低于 10 分钟的下限。
+const okfArchiveTimeout = 10 * time.Minute
+
+func runOKF(rt *Runtime, args []string) error {
+	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" || hasHelp(args[1:]) {
+		okfHelp()
+		return nil
+	}
+	switch args[0] {
+	case "get":
+		return runOKFGet(rt, args[1:])
+	case "infos":
+		return runOKFInfos(rt, args[1:])
+	default:
+		return fmt.Errorf("未知 okf 子命令: %s", args[0])
+	}
+}
+
+func okfHelp() {
+	plainHelp(`coreinsight-cli okf - OKF 知识中心仓
+
+用法:
+  coreinsight-cli okf get --product <产品名称> [--output_path <目录>] [--need_raw true|false]
+  coreinsight-cli okf infos [--status ready|all] [--format table|json]
+
+参数:
+  --product <name>       产品名称，对应 t_km_product_infos.product_name（必填）
+  --output_path <dir>    输出根目录，默认当前工作目录
+  --need_raw <bool>      是否落盘 .raw 文件，默认 true
+  --status <all|ready>   okf infos 状态过滤，默认 all
+  --format <table|json>  okf infos 输出格式，默认 table
+`)
+}
+
+func runOKFGet(rt *Runtime, args []string) error {
+	fs := newFS("okf get")
+	var product, outputPath, needRaw string
+	fs.StringVar(&product, "product", "", "产品名称")
+	fs.StringVar(&outputPath, "output_path", "", "输出根目录")
+	fs.StringVar(&needRaw, "need_raw", "true", "是否落盘 .raw 文件")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if err := required("product", product); err != nil {
+		return err
+	}
+	needRawValue, err := strconv.ParseBool(strings.TrimSpace(needRaw))
+	if err != nil {
+		return fmt.Errorf("--need_raw 必须是 true 或 false")
+	}
+	product = strings.TrimSpace(product)
+	dirName, err := safeDirName(product)
+	if err != nil {
+		return err
+	}
+
+	q := url.Values{}
+	q.Set("product_name", product)
+	resp, payload, err := rt.doJSON("GET", rt.ChatServer+"/knowledgeCenter/product/offering_id?"+q.Encode(), nil, true)
+	if err != nil {
+		return emitReqErr(err)
+	}
+	if err := backendOK(resp, payload); err != nil {
+		return emitBackendErr(err, payload)
+	}
+	data, _ := dataField(payload).(map[string]interface{})
+	found, _ := data["found"].(bool)
+	offeringIDs := stringList(data["offering_ids"])
+	if !found || len(offeringIDs) == 0 {
+		return emitBackendErr(fmt.Errorf("未找到产品 %q 对应的 offering_id", product), payload)
+	}
+
+	baseDir, err := resolveOutputDir(outputPath)
+	if err != nil {
+		return fmt.Errorf("准备输出目录失败: %w", err)
+	}
+	localDir := filepath.Join(baseDir, dirName)
+
+	tmpDir, err := os.MkdirTemp("", "coreinsight-okf-*")
+	if err != nil {
+		return fmt.Errorf("创建临时目录失败: %w", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	seen := make(map[string]bool)
+	groups := make([]okfOfferingGroup, 0, len(offeringIDs))
+	totalOKFs := 0
+	failed := make([]map[string]interface{}, 0)
+	for _, offeringID := range offeringIDs {
+		if seen[offeringID] {
+			continue
+		}
+		seen[offeringID] = true
+		okfs, err := listOKFs(rt, offeringID)
+		if err != nil {
+			failed = append(failed, map[string]interface{}{"offering_id": offeringID, "reason": err.Error()})
+			continue
+		}
+		if len(okfs) == 0 {
+			failed = append(failed, map[string]interface{}{"offering_id": offeringID, "reason": "该 offering 未绑定 OKF 仓"})
+			continue
+		}
+		groups = append(groups, okfOfferingGroup{offeringID: offeringID, okfs: okfs})
+		totalOKFs += len(okfs)
+	}
+
+	// 产品下只有一个 OKF 仓时保持 <product>/ 根目录以兼容旧产物结构；
+	// 存在多个仓时为每仓分配独立子目录，避免同相对路径文件互相覆盖。
+	subdirs := allocateOKFSubdirs(groups, totalOKFs > 1)
+
+	offerings := make([]map[string]interface{}, 0, totalOKFs)
+	for _, group := range groups {
+		for _, okf := range group.okfs {
+			if !strings.EqualFold(okf.Status, "ready") {
+				failed = append(failed, map[string]interface{}{
+					"offering_id": group.offeringID,
+					"okf_id":      okf.ID,
+					"reason":      fmt.Sprintf("OKF 状态为 %q，未就绪", okf.Status),
+				})
+				continue
+			}
+			targetDir := localDir
+			if name, ok := subdirs[okf.ID]; ok {
+				targetDir = filepath.Join(localDir, name)
+			}
+			zipPath := filepath.Join(tmpDir, okf.ID+".zip")
+			if err := downloadArchive(rt, okf.ID, zipPath); err != nil {
+				failed = append(failed, map[string]interface{}{
+					"offering_id": group.offeringID,
+					"okf_id":      okf.ID,
+					"reason":      err.Error(),
+				})
+				continue
+			}
+			count, extractErr := extractArchive(zipPath, targetDir, needRawValue)
+			_ = os.Remove(zipPath)
+			if extractErr != nil || count == 0 {
+				reason := "解压失败或仓库为空"
+				if extractErr != nil {
+					reason = extractErr.Error()
+				}
+				failed = append(failed, map[string]interface{}{
+					"offering_id": group.offeringID,
+					"okf_id":      okf.ID,
+					"reason":      reason,
+				})
+				continue
+			}
+			offerings = append(offerings, map[string]interface{}{
+				"offering_id": group.offeringID,
+				"okf_id":      okf.ID,
+				"project_id":  okf.ProjectID,
+				"branch":      okf.Branch,
+				"file_count":  count,
+				"local_dir":   targetDir,
+			})
+		}
+	}
+
+	if len(offerings) == 0 {
+		return emitBackendErr(fmt.Errorf("产品 %q 的 OKF 仓全部拉取失败", product), map[string]interface{}{"failed": failed})
+	}
+	success(requestID(), map[string]interface{}{
+		"product_name": product,
+		"output_path":  localDir,
+		"offerings":    offerings,
+		"failed":       failed,
+	})
+	return nil
+}
+
+// okfInfo 是 /okf/list 返回的精简视图，仅保留拉取归档所需字段。
+type okfInfo struct {
+	ID        string
+	RepoName  string
+	Branch    string
+	ProjectID string
+	Status    string
+}
+
+type okfOfferingGroup struct {
+	offeringID string
+	okfs       []okfInfo
+}
+
+// allocateOKFSubdirs 为多仓场景分配产品目录下的唯一子目录名；
+// 单仓（multi=false）返回 nil，维持解压到 <product>/ 的原有结构。
+func allocateOKFSubdirs(groups []okfOfferingGroup, multi bool) map[string]string {
+	if !multi {
+		return nil
+	}
+	dirs := make(map[string]string)
+	used := make(map[string]bool)
+	for _, group := range groups {
+		for _, okf := range group.okfs {
+			name := strings.TrimSpace(okf.RepoName)
+			if safe, err := safeDirName(name); err == nil {
+				name = safe
+			} else {
+				name = okf.ID
+			}
+			if used[name] {
+				name = name + "-" + okf.ID
+			}
+			used[name] = true
+			dirs[okf.ID] = name
+		}
+	}
+	return dirs
+}
+
+func listOKFs(rt *Runtime, offeringID string) ([]okfInfo, error) {
+	q := url.Values{}
+	q.Set("offering_id", offeringID)
+	resp, payload, err := rt.doJSON("GET", rt.ChatServer+"/knowledgeCenter/okf/list?"+q.Encode(), nil, true)
+	if err != nil {
+		return nil, err
+	}
+	if err := backendOK(resp, payload); err != nil {
+		return nil, err
+	}
+	data := dataField(payload)
+	raw, ok := data.([]interface{})
+	if !ok {
+		return nil, fmt.Errorf("okf/list 返回 data 格式异常: %T", data)
+	}
+	out := make([]okfInfo, 0, len(raw))
+	for _, item := range raw {
+		m, _ := item.(map[string]interface{})
+		if m == nil {
+			continue
+		}
+		id := strings.TrimSpace(scalarString(m["id"]))
+		if id == "" {
+			continue
+		}
+		out = append(out, okfInfo{
+			ID:        id,
+			RepoName:  strings.TrimSpace(scalarString(m["repo_name"])),
+			Branch:    strings.TrimSpace(scalarString(m["branch"])),
+			ProjectID: strings.TrimSpace(scalarString(m["project_id"])),
+			Status:    strings.TrimSpace(scalarString(m["status"])),
+		})
+	}
+	return out, nil
+}
+
+// downloadArchive 流式下载整仓 zip 到本地临时文件，避免逐文件请求带来的 N+1 往返。
+func downloadArchive(rt *Runtime, okfID, dst string) error {
+	endpoint := fmt.Sprintf("%s/knowledgeCenter/okf/%s/archive",
+		strings.TrimRight(rt.ChatServer, "/"), url.PathEscape(okfID))
+	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
+	if err != nil {
+		return err
+	}
+	rt.addSessionAuth(req)
+	client := rt.httpClient()
+	if client.Timeout < okfArchiveTimeout {
+		client.Timeout = okfArchiveTimeout
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("OKF 归档下载失败: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	f, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(f, resp.Body); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+// extractArchive 解压整仓 zip 到 localDir，按 needRaw 过滤 .raw 目录，并防止 zip slip。
+func extractArchive(zipPath, localDir string, needRaw bool) (int, error) {
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		return 0, fmt.Errorf("打开归档失败: %w", err)
+	}
+	defer zr.Close()
+	prefix := archiveRootPrefix(zr.File)
+	count := 0
+	for _, f := range zr.File {
+		if f.FileInfo().IsDir() {
+			continue
+		}
+		rel := strings.TrimPrefix(f.Name, prefix)
+		rel = strings.TrimPrefix(rel, "/")
+		if rel == "" {
+			continue
+		}
+		if !needRaw && isRawPath(rel) {
+			continue
+		}
+		dst, ok := safeJoin(localDir, rel)
+		if !ok {
+			continue
+		}
+		if err := copyZipEntry(f, dst); err != nil {
+			return count, err
+		}
+		count++
+	}
+	return count, nil
+}
+
+// archiveRootPrefix 探测 CodeHub/GitLab 归档的公共顶层目录（形如 "<repo>-<ref>/"）。
+// 仅当所有文件共享同一首段时才剥离，避免误删仓库根下的同名文件。
+func archiveRootPrefix(files []*zip.File) string {
+	prefix := ""
+	for _, f := range files {
+		if f.FileInfo().IsDir() {
+			continue
+		}
+		name := strings.TrimPrefix(filepath.ToSlash(f.Name), "./")
+		idx := strings.Index(name, "/")
+		if idx <= 0 {
+			return ""
+		}
+		seg := name[:idx]
+		if prefix == "" {
+			prefix = seg
+		} else if prefix != seg {
+			return ""
+		}
+	}
+	if prefix == "" {
+		return ""
+	}
+	return prefix + "/"
+}
+
+// safeJoin 将归档内相对路径拼到 base，并拒绝越界（zip slip）路径。
+func safeJoin(base, rel string) (string, bool) {
+	dst := filepath.Join(base, filepath.FromSlash(rel))
+	relPath, err := filepath.Rel(filepath.Clean(base), filepath.Clean(dst))
+	if err != nil || relPath == ".." || filepath.IsAbs(relPath) ||
+		strings.HasPrefix(relPath, ".."+string(os.PathSeparator)) {
+		return "", false
+	}
+	return dst, true
+}
+
+func copyZipEntry(f *zip.File, dst string) error {
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	rc, err := f.Open()
+	if err != nil {
+		return err
+	}
+	defer rc.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, rc); err != nil {
+		_ = out.Close()
+		return err
+	}
+	return out.Close()
+}
+
+func runOKFInfos(rt *Runtime, args []string) error {
+	fs := newFS("okf infos")
+	var status, format string
+	fs.StringVar(&status, "status", "all", "OKF 状态过滤")
+	fs.StringVar(&format, "format", "table", "输出格式")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	q := url.Values{}
+	q.Set("status", status)
+	resp, payload, err := rt.doJSON("GET", rt.ChatServer+"/knowledgeCenter/okf/infos?"+q.Encode(), nil, true)
+	if err != nil {
+		return emitReqErr(err)
+	}
+	if err := backendOK(resp, payload); err != nil {
+		return emitBackendErr(err, payload)
+	}
+	data, _ := dataField(payload).(map[string]interface{})
+	if data == nil {
+		data = map[string]interface{}{"total": 0, "items": []interface{}{}}
+	}
+	if strings.EqualFold(format, "json") {
+		success(requestID(), data)
+		return nil
+	}
+	items, _ := data["items"].([]interface{})
+	rows := make([][]string, 0, len(items))
+	for _, item := range items {
+		m, _ := item.(map[string]interface{})
+		rows = append(rows, []string{
+			scalarString(m["product_name"]),
+			scalarString(m["offering_id"]),
+			scalarString(m["repo_url"]),
+			scalarString(m["branch"]),
+		})
+	}
+	printTable([]string{"PRODUCT_NAME", "OFFERING_ID", "REPO_URL", "BRANCH"}, rows)
+	return nil
+}
+
+func safeDirName(name string) (string, error) {
+	name = strings.TrimSpace(name)
+	name = strings.NewReplacer("/", "_", "\\", "_").Replace(name)
+	name = filepath.Base(name)
+	if name == "" || name == "." || name == ".." {
+		return "", fmt.Errorf("非法的产品名称: %q", name)
+	}
+	return name, nil
+}
+
+func stringList(v interface{}) []string {
+	raw, ok := v.([]interface{})
+	if !ok {
+		return nil
+	}
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		if s := strings.TrimSpace(scalarString(item)); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func isRawPath(path string) bool {
+	path = strings.TrimPrefix(filepath.ToSlash(path), "/")
+	return path == ".raw" || strings.HasPrefix(path, ".raw/") || strings.Contains(path, "/.raw/")
+}
+```
+
+---
+
+## `cli/internal/cli/output.go`
+
+```go
+package cli
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"strings"
+)
+
+const (
+	codeInvalidParams   = -32602
+	codeInternalError   = -32603
+	codeBackendError    = -32000
+	codeUnauthenticated = -32002
+)
+
+type rpcError struct {
+	Code    int         `json:"code"`
+	Message string      `json:"message"`
+	Data    interface{} `json:"data,omitempty"`
+}
+type rpcResponse struct {
+	JSONRPC string      `json:"jsonrpc"`
+	Result  interface{} `json:"result,omitempty"`
+	Error   *rpcError   `json:"error,omitempty"`
+	ID      string      `json:"id"`
+}
+
+func requestID() string {
+	b := make([]byte, 4)
+	if _, err := rand.Read(b); err != nil {
+		return "req-0"
+	}
+	return "req-" + hex.EncodeToString(b)
+}
+func emit(v rpcResponse) {
+	v.JSONRPC = "2.0"
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	_ = enc.Encode(v)
+}
+func success(id string, result interface{}) { emit(rpcResponse{ID: id, Result: result}) }
+func failure(id string, code int, message string, data interface{}) {
+	emit(rpcResponse{ID: id, Error: &rpcError{Code: code, Message: message, Data: data}})
+}
+func plainHelp(format string, args ...interface{}) { fmt.Fprintf(os.Stdout, format, args...) }
+
+// printTable 以两空格分隔输出对齐的文本表格。
+func printTable(headers []string, rows [][]string) {
+	widths := make([]int, len(headers))
+	for i, h := range headers {
+		widths[i] = len(h)
+	}
+	for _, row := range rows {
+		for i, cell := range row {
+			if i < len(widths) && len(cell) > widths[i] {
+				widths[i] = len(cell)
+			}
+		}
+	}
+	printRow := func(cells []string) {
+		var b strings.Builder
+		for i := range headers {
+			if i > 0 {
+				b.WriteString("  ")
+			}
+			cell := ""
+			if i < len(cells) {
+				cell = cells[i]
+			}
+			b.WriteString(cell)
+			if i < len(headers)-1 {
+				b.WriteString(strings.Repeat(" ", widths[i]-len(cell)))
+			}
+		}
+		fmt.Println(b.String())
+	}
+	printRow(headers)
+	for _, row := range rows {
+		printRow(row)
+	}
+}
+```
