@@ -1,0 +1,1252 @@
+# CLI 全量源码汇总
+
+> 本文档汇总 `cli/` 目录下全部非测试 Go 源码（`*.go`，不含 `*_test.go`），每段开头标注原文件路径。
+
+
+---
+
+## `cli/cmd/coreinsight-cli/main.go`
+
+```go
+package main
+
+import (
+	"os"
+
+	"coreinsight-cli/internal/cli"
+)
+
+func main() {
+	os.Exit(cli.Run(os.Args[1:]))
+}
+```
+
+---
+
+## `cli/internal/cli/archive.go`
+
+```go
+package cli
+
+import (
+	"archive/zip"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// resolveOutputDir 解析输出目录：空值落到当前工作目录，并确保目录存在。
+func resolveOutputDir(flagValue string) (string, error) {
+	dir := strings.TrimSpace(flagValue)
+	if dir == "" {
+		dir = "."
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(abs, 0o755); err != nil {
+		return "", err
+	}
+	return abs, nil
+}
+
+// extractZipArchive 解压 ZIP 到 destDir 下并返回解压后的目录。
+// 所有文件条目共享同一顶层目录时，结果为 destDir/<顶层目录>；
+// 否则解压到 destDir/<fallbackName>。同名路径会被覆盖。
+func extractZipArchive(zipPath, destDir, fallbackName string) (string, error) {
+	r, err := zip.OpenReader(zipPath)
+	if err != nil {
+		return "", err
+	}
+	defer r.Close()
+
+	root := ""
+	hasTopFile := false
+	for _, f := range r.File {
+		if f.FileInfo().IsDir() {
+			continue
+		}
+		name := filepath.ToSlash(f.Name)
+		if !filepath.IsLocal(name) {
+			return "", fmt.Errorf("压缩包内含不安全路径: %s", f.Name)
+		}
+		seg := strings.SplitN(name, "/", 2)
+		if len(seg) == 1 {
+			hasTopFile = true
+			continue
+		}
+		if root == "" {
+			root = seg[0]
+		} else if seg[0] != root {
+			root = ""
+			break
+		}
+	}
+	dest := fallbackName
+	if root == "" || hasTopFile {
+		if !filepath.IsLocal(dest) {
+			return "", fmt.Errorf("解压目录名不合法: %s", dest)
+		}
+		dest = filepath.Join(destDir, dest)
+	} else {
+		// 所有条目已带同一顶层目录名，直接解压到 destDir，
+		// 由条目自身路径构成 destDir/<顶层目录>/... 。
+		dest = filepath.Join(destDir, root)
+	}
+	if err := os.MkdirAll(dest, 0o755); err != nil {
+		return "", err
+	}
+
+	for _, f := range r.File {
+		base := dest
+		if root != "" && !hasTopFile {
+			base = destDir
+		}
+		if err := extractZipEntry(f, base); err != nil {
+			return "", err
+		}
+	}
+	return dest, nil
+}
+
+func extractZipEntry(f *zip.File, destDir string) error {
+	name := filepath.ToSlash(f.Name)
+	if !filepath.IsLocal(name) {
+		return fmt.Errorf("压缩包内含不安全路径: %s", f.Name)
+	}
+	target := filepath.Join(destDir, filepath.FromSlash(name))
+	if f.FileInfo().IsDir() {
+		return os.MkdirAll(target, 0o755)
+	}
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		return err
+	}
+	src, err := f.Open()
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	dst, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, f.Mode())
+	if err != nil {
+		return err
+	}
+	_, copyErr := io.Copy(dst, src)
+	closeErr := dst.Close()
+	if copyErr != nil {
+		return copyErr
+	}
+	return closeErr
+}
+```
+
+---
+
+## `cli/internal/cli/auth.go`
+
+```go
+package cli
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"flag"
+	"fmt"
+	"net/http"
+	"os"
+	"os/exec"
+	"runtime"
+	"strings"
+	"time"
+)
+
+// devUC 浏览器授权登录接口路径，与 agentcenter CLI 完全一致：
+//
+//	GET <marketBaseURL>/mcpService/external/v1/auth/devUC/authorizeUrl?fromSource=<key>
+//	GET <marketBaseURL>/mcpService/external/v1/auth/devUC/token?fromSource=<key>
+const (
+	devUCAuthorizePath = "/mcpService/external/v1/auth/devUC/authorizeUrl"
+	devUCTokenPath     = "/mcpService/external/v1/auth/devUC/token"
+)
+
+// pollInterval / pollMaxRetry 声明为 var 便于测试覆盖加速轮询。
+var (
+	pollInterval  = 1 * time.Second
+	pollMaxRetry  = 60
+	fromSourceFn  = defaultFromSource
+	openBrowserFn = openBrowser
+)
+
+var errUnauthenticated = errors.New("unauthenticated")
+var errAuthorizationTimeout = errors.New("授权超时：未在时限内收到本次浏览器授权的 token")
+
+type loginOpts struct {
+	callerID      string
+	noBrowser     bool
+	timeoutSecs   int
+	method        string
+	username      string
+	password      string
+	passwordStdin bool
+	body          string
+	bodyFile      string
+}
+
+func runAuth(rt *Runtime, args []string) error {
+	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
+		authHelp()
+		return nil
+	}
+	switch args[0] {
+	case "login":
+		return runAuthLogin(rt, args[1:])
+	case "logout":
+		return runAuthLogout(rt)
+	case "status":
+		return runAuthStatus(rt, args[1:])
+	default:
+		return fmt.Errorf("未知 auth 子命令: %s", args[0])
+	}
+}
+
+func runAuthLogin(rt *Runtime, args []string) error {
+	var o loginOpts
+	fs := newFS("auth login")
+	fs.StringVar(&o.method, "method", "", "登录方式 browser/password；默认浏览器，显式账密参数选择密码登录")
+	fs.StringVar(&o.username, "username", "", "账号密码登录的工号，同时绑定为 caller_id")
+	fs.StringVar(&o.username, "u", "", "--username 的简写")
+	fs.StringVar(&o.password, "password", "", "密码；推荐使用交互输入或 --password-stdin")
+	fs.StringVar(&o.password, "p", "", "--password 的简写")
+	fs.BoolVar(&o.passwordStdin, "password-stdin", false, "从标准输入读取密码")
+	fs.StringVar(&o.body, "body", "", "原始登录 JSON 请求体")
+	fs.StringVar(&o.bodyFile, "body-file", "", "从文件读取原始登录 JSON，优先于 --body")
+	fs.StringVar(&o.callerID, "caller_id", "", "本次登录绑定的调用者工号，后续业务命令自动携带")
+	fs.BoolVar(&o.noBrowser, "no-browser", false, "不自动打开浏览器，仅打印授权链接供手动复制")
+	fs.IntVar(&o.timeoutSecs, "timeout", pollMaxRetry, "授权轮询超时秒数（默认 60）")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			authLoginHelp()
+			return nil
+		}
+		return err
+	}
+	if o.timeoutSecs <= 0 {
+		return fmt.Errorf("--timeout 必须为正整数秒")
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("auth login 不接受位置参数")
+	}
+	set := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	credentials := set["username"] || set["u"] || set["password"] || set["p"] || o.passwordStdin || set["body"] || set["body-file"]
+	switch o.method {
+	case "", "browser", "password":
+	default:
+		return fmt.Errorf("--method 必须为 browser 或 password")
+	}
+	if o.method == "browser" && credentials {
+		return fmt.Errorf("--method browser 不能与账号密码参数一起使用")
+	}
+	if o.method == "password" || credentials {
+		if o.noBrowser || set["timeout"] {
+			return fmt.Errorf("密码登录不使用 --no-browser 或登录后的 --timeout；HTTP 超时请放在 auth login 之前")
+		}
+		return runPasswordLogin(rt, &o, set)
+	}
+
+	o.callerID = strings.TrimSpace(o.callerID)
+	if err := required("caller_id", o.callerID); err != nil {
+		return fmt.Errorf("登录时需输入一次调用者工号：coreinsight-cli auth login --caller_id <工号>；后续调用自动读取会话")
+	}
+
+	id := requestID()
+	market := rt.MarketServer
+	if market == "" {
+		failure(id, codeInternalError, "No Market Server", "未配置市场服务地址，请使用 --market-server 或环境变量 COREINSIGHT_MARKET_SERVER 指定")
+		return errHandled
+	}
+	fromSource, err := fromSourceFn()
+	if err != nil {
+		failure(id, codeInternalError, "Authorization Initialization Failed", "无法生成本次授权标识")
+		return errHandled
+	}
+
+	// 1. 请求授权 URL
+	authURL, err := fetchAuthorizeURL(rt, market, fromSource)
+	if err != nil {
+		failure(id, codeInternalError, "Request Authorize URL Failed", err.Error())
+		return errHandled
+	}
+
+	// 2. 打开浏览器（或仅打印链接）
+	fmt.Fprintf(os.Stderr, "请在浏览器中完成授权。若未自动打开，请手动复制以下链接：\n  %s\n", authURL)
+	browserLaunched := false
+	if !o.noBrowser {
+		if err := openBrowserFn(authURL); err != nil {
+			fmt.Fprintf(os.Stderr, "[警告] 自动打开浏览器失败：%v，请手动复制上方链接。\n", err)
+		} else {
+			browserLaunched = true
+		}
+	}
+
+	// 3. 轮询 token
+	token, err := pollToken(rt, market, fromSource, o.timeoutSecs)
+	if err != nil {
+		message := "Authorization Failed"
+		if errors.Is(err, errAuthorizationTimeout) {
+			message = "Authorization Timeout"
+		}
+		failure(id, codeInternalError, message, err.Error())
+		return errHandled
+	}
+
+	// 4. 后端未提供有效期；不据此推断 token 永久有效。
+	sess := &Session{
+		Token:    token,
+		CallerID: o.callerID,
+		Server:   rt.AuthServer,
+		Market:   market,
+		SavedAt:  time.Now().Format(time.RFC3339),
+	}
+	if err := saveSession(sess); err != nil {
+		failure(id, codeInternalError, "Session Save Failed", err.Error())
+		return errHandled
+	}
+	rt.Session = sess
+
+	success(id, map[string]interface{}{
+		"authenticated":              true,
+		"credential_state":           "stored",
+		"server_verified":            false,
+		"source":                     "devuc_token_response",
+		"method":                     "browser",
+		"caller_id":                  sess.callerID(),
+		"caller_id_bound":            true,
+		"caller_id_source":           "login_input",
+		"browser_open_requested":     !o.noBrowser,
+		"browser_launcher_succeeded": browserLaunched,
+		"hint":                       "已获取并保存本次授权返回的凭证；尚未验证业务接口。saved_at 是本地保存时间，不是用户点击授权的时间。",
+		"server":                     rt.AuthServer,
+		"market":                     market,
+		"token":                      maskedToken(token),
+		"session_file":               sessionFile(),
+		"saved_at":                   sess.SavedAt,
+		"expires_at":                 nullable(sess.ExpiresAt),
+	})
+	return nil
+}
+
+// fetchAuthorizeURL 向市场服务请求 devUC 授权页 URL。
+// 响应可能是纯字符串，也可能是 {"code":200,"data":"<url>"} 形式，二者均兼容。
+func fetchAuthorizeURL(rt *Runtime, market, fromSource string) (string, error) {
+	fullURL := market + devUCAuthorizePath + "?fromSource=" + fromSource
+	if rt.Debug {
+		fmt.Fprintf(os.Stderr, "[debug] 请求 devUC 授权链接\n")
+	}
+	req, err := http.NewRequest(http.MethodGet, fullURL, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Accept", "application/json")
+	resp, err := rt.httpClient().Do(req)
+	if err != nil {
+		return "", fmt.Errorf("授权页请求失败，请检查市场地址、网络和超时设置")
+	}
+	defer resp.Body.Close()
+	raw, err := readAuthResponse(resp)
+	if err != nil {
+		return "", err
+	}
+	value, err := authResponseString(raw)
+	if err != nil {
+		return "", err
+	}
+	if !validAuthorizeURL(value) {
+		return "", fmt.Errorf("授权页响应不是有效的 HTTP(S) URL")
+	}
+	return value, nil
+}
+
+// pollToken 轮询 devUC token 接口，直到拿到非空 token 或超时。
+func pollToken(rt *Runtime, market, fromSource string, maxRetry int) (string, error) {
+	fullURL := market + devUCTokenPath + "?fromSource=" + fromSource
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(maxRetry)*pollInterval)
+	defer cancel()
+	for i := 0; i < maxRetry; i++ {
+		if rt.Debug {
+			fmt.Fprintf(os.Stderr, "[debug] poll token attempt %d/%d\n", i+1, maxRetry)
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil)
+		if err != nil {
+			return "", err
+		}
+		req.Header.Set("Accept", "application/json")
+		resp, err := rt.httpClient().Do(req)
+		if err != nil {
+			if ctx.Err() != nil {
+				return "", errAuthorizationTimeout
+			}
+			return "", fmt.Errorf("token 请求失败，请检查市场地址、网络和超时设置")
+		}
+		raw, err := readAuthResponse(resp)
+		_ = resp.Body.Close()
+		if err != nil {
+			if ctx.Err() != nil {
+				return "", errAuthorizationTimeout
+			}
+			return "", err
+		}
+		token, err := extractToken(raw)
+		if err != nil {
+			return "", err
+		}
+		if token != "" {
+			return token, nil
+		}
+		timer := time.NewTimer(pollInterval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return "", errAuthorizationTimeout
+		case <-timer.C:
+		}
+	}
+	return "", errAuthorizationTimeout
+}
+
+// 每次显式登录创建独立授权事务，不用机器固定标识找回历史 token。
+func defaultFromSource() (string, error) {
+	var nonce [32]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(nonce[:]), nil
+}
+
+// openBrowser 跨平台打开默认浏览器。
+// 等待启动命令结束以捕获失败；成功不等于窗口可见或用户已确认授权。
+func openBrowser(url string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return browserCommand(ctx, runtime.GOOS, url).Run()
+}
+
+func browserCommand(ctx context.Context, platform, url string) *exec.Cmd {
+	var cmd *exec.Cmd
+	switch platform {
+	case "windows":
+		cmd = exec.CommandContext(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Command",
+			"$ErrorActionPreference = 'Stop'; Start-Process -FilePath '"+strings.ReplaceAll(url, "'", "''")+"'")
+	case "darwin":
+		cmd = exec.CommandContext(ctx, "open", url)
+	default:
+		cmd = exec.CommandContext(ctx, "xdg-open", url)
+	}
+	cmd.Stdin = nil
+	cmd.Stdout = nil
+	cmd.Stderr = nil
+	return cmd
+}
+
+func runAuthStatus(rt *Runtime, args []string) error {
+	if hasHelp(args) {
+		authStatusHelp()
+		return nil
+	}
+	if len(args) > 0 {
+		return fmt.Errorf("auth status 不接受位置参数")
+	}
+	id := requestID()
+	if rt.Session == nil {
+		failure(id, codeUnauthenticated, "Not Authenticated", map[string]interface{}{"authenticated": false, "reason": "no_session", "session_file": sessionFile(), "hint": "请执行: coreinsight-cli auth login --caller_id <工号>（浏览器授权登录）"})
+		return errUnauthenticated
+	}
+	if expired, reason := rt.Session.expired(); expired {
+		failure(id, codeUnauthenticated, "Session Invalid", map[string]interface{}{"authenticated": false, "reason": reason, "username": rt.Session.Username, "saved_at": rt.Session.SavedAt, "expires_at": nullable(rt.Session.ExpiresAt), "session_file": sessionFile(), "hint": "本地会话无效或已过期，请重新执行: coreinsight-cli auth login --caller_id <工号>（浏览器授权登录）"})
+		return errUnauthenticated
+	}
+	success(id, map[string]interface{}{
+		"authenticated":    true,
+		"credential_state": "stored",
+		"server_verified":  false,
+		"hint":             "仅检查本地凭证；尚未验证服务端授权。saved_at 是本地保存时间，不是浏览器授权时间。",
+		"source":           "session_file",
+		"username":         nullable(rt.Session.Username),
+		"caller_id":        nullable(rt.Session.callerID()),
+		"caller_id_bound":  rt.Session.callerID() != "",
+		"server":           rt.AuthServer,
+		"market":           nullable(rt.Session.Market),
+		"token":            maskedToken(rt.Session.Token),
+		"cookie":           maskedCookie(rt.Session.Cookie),
+		"session_file":     sessionFile(),
+		"saved_at":         rt.Session.SavedAt,
+		"expires_at":       nullable(rt.Session.ExpiresAt),
+		"age_seconds":      rt.Session.ageSeconds(),
+	})
+	return nil
+}
+
+func runAuthLogout(rt *Runtime) error {
+	removed, err := clearSession()
+	if err != nil {
+		return err
+	}
+	rt.Session = nil
+	success(requestID(), map[string]interface{}{"authenticated": false, "cleared": removed, "session_file": sessionFile()})
+	return nil
+}
+
+func maskedToken(token string) string {
+	if token == "" {
+		return ""
+	}
+	if len(token) <= 8 {
+		return strings.Repeat("*", len(token))
+	}
+	return token[:3] + "******" + token[len(token)-3:]
+}
+
+func authHelp() {
+	plainHelp("用法:\n  coreinsight-cli auth login --caller_id <工号> [登录参数]  默认浏览器\n  coreinsight-cli auth login --username <工号> [密码参数]  账号密码登录\n  coreinsight-cli auth status\n  coreinsight-cli auth logout\n")
+}
+func authLoginHelp() {
+	plainHelp(`用法:
+  coreinsight-cli auth login --caller_id <工号>
+  coreinsight-cli auth login --caller_id <工号> --no-browser
+  coreinsight-cli auth login --caller_id <工号> --timeout 120
+  coreinsight-cli auth login --username <工号>
+  coreinsight-cli auth login --username <工号> --password-stdin
+  coreinsight-cli auth login --username <工号> --password <密码>
+  coreinsight-cli auth login --method password
+  coreinsight-cli auth login --body-file <登录JSON文件>
+
+默认使用浏览器；显式 --username/-u、--password/-p、--password-stdin、--body 或 --body-file
+选择账号密码登录，也可使用 --method password。环境变量本身不切换默认方式。
+--method browser 与账密参数不能混用；--no-browser 只用于浏览器授权。
+
+浏览器授权登录（复用 agentcenter devUC 流程）:
+  1. 每次生成新的随机授权标识，向市场服务请求授权页 URL
+  2. 自动打开默认浏览器（--no-browser 则仅打印链接供手动复制）
+  3. 用户在浏览器完成授权，CLI 轮询后端获取 token
+  4. 校验成功响应后，将 token 和本次输入的 caller_id 一起保存到会话
+
+参数:
+  --caller_id <工号>  浏览器登录必填；密码登录自动使用 username，若传入则必须一致
+  --no-browser        不自动打开浏览器，仅打印授权链接
+  --timeout <seconds> 授权轮询超时秒数（默认 60）
+  --market-server <url> 覆盖市场服务地址（默认 https://agent.huawei.com，可用环境变量 COREINSIGHT_MARKET_SERVER）
+
+账号密码登录（POST https://login.huawei.com/login1/rest/hwidcenter/login）:
+  --username/-u <工号>  登录账号；未传时读取 COREINSIGHT_AUTH_USERNAME，再读 OMRES_AUTH_USERNAME
+  显式选择密码方式但未提供账号时，可在终端交互输入工号。
+  --password/-p <密码>  直接传入密码（可能留在命令历史或进程参数，推荐以下方式）
+  --password-stdin     从标准输入读取密码，不能与 --password 同时使用
+  未指定密码时读取 COREINSIGHT_AUTH_PASSWORD，再读 OMRES_AUTH_PASSWORD，最后尝试终端无回显输入。
+  --body <JSON> / --body-file <文件>  原始请求体，文件优先；不补写或覆盖请求字段
+  原始请求体需含 loginAccount 工号（兼容 userName）；显式 username/caller_id 必须与其一致。
+  --method password    显式选择密码登录，可配合上述环境变量用于脚本
+  --auth-server <url>  覆盖密码登录服务，可用 COREINSIGHT_AUTH_SERVER；不影响 devUC
+  普通账密请求体含 loginAccount/uid/password/appId/lang/cid/encryptedPasswordSwitch。
+  loginAccount 和 uid 均取登录工号；appId=com.huawei.so.iam.iam_heds，lang=zh_CN，
+  cid 为空，encryptedPasswordSwitch=off。HTTP 2xx、业务 code=0 且有有效 Cookie 才保存。
+  会话不存储密码或原始请求体。
+  HTTP 超时放在命令前，例如: coreinsight-cli --timeout 30 auth login --username <工号>
+
+注: --no-browser 仅关闭自动打开，仍需完成本次授权。已有浏览器 SSO
+    可能自动完成授权。后端未返回有效期不代表 token 永久有效。
+    auth status 只检查本地凭证，不验证服务端。logout 只清除本地凭证。
+    浏览器 caller_id 由本次输入，并非服务端返回的已验证身份；请填当前 SSO 账号工号。
+    密码登录将 username 绑定为 caller_id；业务请求使用 Cookie，不继承旧 token。
+    user_id 是检索过滤字段，不作为登录身份；业务命令不能覆盖会话 caller_id。
+`)
+}
+func authStatusHelp() {
+	plainHelp("用法:\n  coreinsight-cli auth status\n\n退出码: 0=本地存在格式有效且未标记过期的凭证，3=本地凭证缺失/无效/过期。\n不会请求服务端验证；server_verified 固定为 false。\ncaller_id_bound=false 表示旧会话未绑定工号；执行需要调用者身份的任务前，请 auth login --caller_id <工号>。\n")
+}
+```
+
+---
+
+## `cli/internal/cli/auth_password.go`
+
+```go
+package cli
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+)
+
+// IDaaS password login uses its own endpoint and payload, independently of devUC.
+const passwordLoginPath = "/rest/hwidcenter/login"
+
+func runPasswordLogin(rt *Runtime, o *loginOpts, set map[string]bool) error {
+	body, username, err := buildPasswordLoginBody(o, set)
+	if err != nil {
+		return err
+	}
+	if set["caller_id"] && strings.TrimSpace(o.callerID) != username {
+		return fmt.Errorf("密码登录的 --caller_id 必须与登录工号一致；通常可省略，自动绑定登录账号")
+	}
+	if !validAuthorizeURL(rt.AuthServer) {
+		return fmt.Errorf("账号密码登录地址无效，请检查 --auth-server 或 COREINSIGHT_AUTH_SERVER")
+	}
+	cookie, expires, err := requestPasswordLogin(rt, body)
+	if err != nil {
+		failure(requestID(), codeBackendError, "Password Login Failed", err.Error())
+		return errHandled
+	}
+	sess := &Session{
+		Cookie: cookie, Username: username, CallerID: username,
+		Server: rt.AuthServer, SavedAt: time.Now().Format(time.RFC3339),
+	}
+	if !expires.IsZero() {
+		sess.ExpiresAt = expires.Format(time.RFC3339)
+	}
+	if err := saveSession(sess); err != nil {
+		failure(requestID(), codeInternalError, "Session Save Failed", err.Error())
+		return errHandled
+	}
+	// Replace the previous session only after validation and persistence succeed.
+	rt.Session = sess
+	success(requestID(), map[string]interface{}{
+		"authenticated": true, "credential_state": "stored", "server_verified": false,
+		"source": "password_login_response", "method": "password", "username": username,
+		"caller_id": username, "caller_id_bound": true, "caller_id_source": "login_username",
+		"browser_open_requested": false, "browser_launcher_succeeded": false,
+		"server": rt.AuthServer, "cookie": maskedCookie(cookie), "session_file": sessionFile(),
+		"saved_at": sess.SavedAt, "expires_at": nullable(sess.ExpiresAt),
+		"hint": "账号密码接口已返回成功和 Cookie，已绑定登录工号；尚未验证业务接口。",
+	})
+	return nil
+}
+
+func buildPasswordLoginBody(o *loginOpts, set map[string]bool) ([]byte, string, error) {
+	// Preserve the original --body-file > --body > credential-fields order.
+	// Raw JSON is sent unchanged, so callers can supply their IDaaS app fields.
+	if set["body-file"] || set["body"] {
+		const maxBodyBytes = 64 << 10
+		raw := []byte(o.body)
+		if set["body-file"] {
+			f, err := os.Open(o.bodyFile)
+			if err != nil {
+				return nil, "", fmt.Errorf("无法读取登录 --body-file")
+			}
+			defer f.Close()
+			raw, err = io.ReadAll(io.LimitReader(f, maxBodyBytes+1))
+			if err != nil {
+				return nil, "", fmt.Errorf("无法读取登录 --body-file")
+			}
+		}
+		if len(raw) > maxBodyBytes {
+			return nil, "", fmt.Errorf("登录 JSON 请求体过大")
+		}
+		var payload map[string]interface{}
+		if json.Unmarshal(raw, &payload) != nil || payload == nil {
+			return nil, "", fmt.Errorf("登录请求体必须是合法 JSON 对象")
+		}
+		username, _ := payload["loginAccount"].(string)
+		legacyName, _ := payload["userName"].(string)
+		if username == "" {
+			username = legacyName
+		} else if legacyName != "" && legacyName != username {
+			return nil, "", fmt.Errorf("登录请求体中的账号字段不一致")
+		}
+		username = strings.TrimSpace(username)
+		if username == "" {
+			return nil, "", fmt.Errorf("登录请求体缺少 loginAccount 工号")
+		}
+		if (set["username"] || set["u"]) && strings.TrimSpace(o.username) != username {
+			return nil, "", fmt.Errorf("--username 必须与登录请求体的工号一致")
+		}
+		return raw, username, nil
+	}
+
+	username := strings.TrimSpace(o.username)
+	if !set["username"] && !set["u"] {
+		username = strings.TrimSpace(os.Getenv("COREINSIGHT_AUTH_USERNAME"))
+		if username == "" {
+			username = strings.TrimSpace(os.Getenv("OMRES_AUTH_USERNAME"))
+		}
+		if username == "" && stdinIsTerminal() {
+			var err error
+			username, err = promptUsername()
+			if err != nil {
+				return nil, "", err
+			}
+		}
+	}
+	if username == "" {
+		return nil, "", fmt.Errorf("密码登录缺少工号：请使用 --username、COREINSIGHT_AUTH_USERNAME 或 OMRES_AUTH_USERNAME")
+	}
+	password, err := resolveLoginPassword(o, set)
+	if err != nil {
+		return nil, "", err
+	}
+	body, err := json.Marshal(map[string]string{
+		"loginAccount":            username,
+		"uid":                     username,
+		"password":                password,
+		"lang":                    "zh_CN",
+		"cid":                     "",
+		"appId":                   "com.huawei.so.iam.iam_heds",
+		"encryptedPasswordSwitch": "off",
+	})
+	return body, username, err
+}
+
+func resolveLoginPassword(o *loginOpts, set map[string]bool) (string, error) {
+	explicit := set["password"] || set["p"]
+	if o.passwordStdin && explicit {
+		return "", fmt.Errorf("--password 与 --password-stdin 不能同时使用")
+	}
+	var password string
+	switch {
+	case o.passwordStdin:
+		const maxPasswordBytes = 64 << 10
+		raw, err := io.ReadAll(io.LimitReader(os.Stdin, maxPasswordBytes+1))
+		if err != nil || len(raw) > maxPasswordBytes {
+			return "", fmt.Errorf("读取密码失败或输入过长")
+		}
+		password = strings.TrimRight(string(raw), "\r\n")
+	case explicit:
+		password = o.password
+	default:
+		password = os.Getenv("COREINSIGHT_AUTH_PASSWORD")
+		if password == "" {
+			password = os.Getenv("OMRES_AUTH_PASSWORD")
+		}
+		if password == "" {
+			if !stdinIsTerminal() {
+				return "", fmt.Errorf("缺少密码：请使用 --password-stdin、COREINSIGHT_AUTH_PASSWORD / OMRES_AUTH_PASSWORD，或在终端执行 auth login --username <工号> 无回显输入")
+			}
+			var err error
+			password, err = promptPassword()
+			if err != nil {
+				return "", err
+			}
+		}
+	}
+	if password == "" {
+		return "", fmt.Errorf("密码不能为空")
+	}
+	return password, nil
+}
+
+func requestPasswordLogin(rt *Runtime, body []byte) (string, time.Time, error) {
+	req, err := http.NewRequest(http.MethodPost, strings.TrimRight(rt.AuthServer, "/")+passwordLoginPath, bytes.NewReader(body))
+	if err != nil {
+		return "", time.Time{}, fmt.Errorf("无法创建账号密码登录请求")
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	if rt.Debug {
+		fmt.Fprintln(os.Stderr, "[debug] 请求账号密码登录接口（凭证与响应不输出）")
+	}
+	client := rt.httpClient()
+	defer client.CloseIdleConnections()
+	// Never redirect a password-bearing request or mistake an SSO HTML page for success.
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", time.Time{}, fmt.Errorf("账号密码登录请求失败，请检查登录地址、网络和超时设置")
+	}
+	defer resp.Body.Close()
+	raw, err := readAuthResponse(resp)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	var payload map[string]interface{}
+	if err := json.Unmarshal(raw, &payload); err != nil || payload == nil {
+		return "", time.Time{}, fmt.Errorf("账号密码登录接口未返回有效 JSON 对象")
+	}
+	if err := checkAuthSuccess(payload); err != nil {
+		return "", time.Time{}, err
+	}
+	// IDaaS reports success via statusCode=0 (password login) or code=0 (legacy);
+	// devUC's code=200 is a different contract handled by checkAuthSuccess.
+	switch payload["statusCode"] {
+	case float64(0), "0":
+	default:
+		switch payload["code"] {
+		case float64(0), "0":
+		default:
+			return "", time.Time{}, fmt.Errorf("账号密码登录接口未返回成功业务码 0")
+		}
+	}
+	cookie, expires := extractCookieWithExpiry(resp)
+	if cookie == "" {
+		return "", time.Time{}, fmt.Errorf("登录响应中没有可用的 Set-Cookie，未保存会话")
+	}
+	return cookie, expires, nil
+}
+
+func extractCookieWithExpiry(resp *http.Response) (string, time.Time) {
+	// Keep the final value for each cookie name, including deletion cookies.
+	values := make(map[string]*http.Cookie)
+	var names []string
+	for _, c := range resp.Cookies() {
+		if _, exists := values[c.Name]; !exists {
+			names = append(names, c.Name)
+		}
+		values[c.Name] = c
+	}
+	now := time.Now()
+	var parts []string
+	var earliest time.Time
+	for _, name := range names {
+		c := values[name]
+		if c.Value == "" || c.MaxAge < 0 {
+			continue
+		}
+		expires := c.Expires
+		if c.MaxAge > 0 {
+			expires = now.Add(time.Duration(c.MaxAge) * time.Second)
+		}
+		if !expires.IsZero() {
+			if !expires.After(now) {
+				continue
+			}
+			if earliest.IsZero() || expires.Before(earliest) {
+				earliest = expires
+			}
+		}
+		parts = append(parts, (&http.Cookie{Name: c.Name, Value: c.Value}).String())
+	}
+	return strings.Join(parts, "; "), earliest
+}
+```
+
+---
+
+## `cli/internal/cli/auth_response.go`
+
+```go
+package cli
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"mime"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
+	"unicode"
+)
+
+// Errors deliberately omit response bodies: they can contain credentials or SSO URLs.
+func readAuthResponse(resp *http.Response) ([]byte, error) {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("授权接口返回 HTTP %d", resp.StatusCode)
+	}
+	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if mediaType == "text/html" || mediaType == "application/xhtml+xml" {
+		return nil, fmt.Errorf("授权接口返回了 HTML 页面")
+	}
+	const maxResponseBytes = 64 << 10
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("读取授权接口响应失败")
+	}
+	if len(raw) > maxResponseBytes {
+		return nil, fmt.Errorf("授权接口响应过大")
+	}
+	// Validate the actual payload below. Preserve the existing bare-string
+	// URL/token contract independently of the declared media type.
+	return raw, nil
+}
+
+// Accept the legacy plain-string format and explicit successful JSON envelopes.
+// Empty/null responses and successful envelopes with missing/null data have no
+// value yet: token polling treats them as pending, while URL fetching rejects
+// them as invalid URLs. Never stringify JSON errors or non-string data into credentials.
+func authResponseString(raw []byte) (string, error) {
+	body := strings.TrimSpace(string(raw))
+	if body == "" {
+		return "", nil
+	}
+	var value interface{}
+	if err := json.Unmarshal([]byte(body), &value); err != nil {
+		if strings.ContainsAny(body[:1], "{[\"") {
+			return "", fmt.Errorf("授权接口返回了无效 JSON")
+		}
+		return body, nil
+	}
+	switch v := value.(type) {
+	case nil:
+		return "", nil
+	case string:
+		return strings.TrimSpace(v), nil
+	case map[string]interface{}:
+		if err := checkAuthSuccess(v); err != nil {
+			return "", err
+		}
+		// devUC can return {"code":200,"message":"OK"} before authorization
+		// completes. Only after checking success may missing data mean pending.
+		data := v["data"]
+		if data == nil {
+			return "", nil
+		}
+		if text, ok := data.(string); ok {
+			return strings.TrimSpace(text), nil
+		}
+		return "", fmt.Errorf("授权接口 data 必须为字符串或 null")
+	default:
+		return "", fmt.Errorf("授权接口响应必须为字符串或成功 JSON 对象")
+	}
+}
+
+// Both login methods require an explicit success marker. Do not echo backend
+// messages: an error response can contain the password or session credentials.
+func checkAuthSuccess(payload map[string]interface{}) error {
+	hasSuccess := false
+	if code, exists := payload["code"]; exists {
+		switch code {
+		case float64(0), float64(200), "0", "200":
+			hasSuccess = true
+		default:
+			return fmt.Errorf("授权接口返回了非成功业务码")
+		}
+	}
+	// IDaaS password login reports success via statusCode/statusText rather than code.
+	if code, exists := payload["statusCode"]; exists {
+		switch code {
+		case float64(0), "0":
+			hasSuccess = true
+		default:
+			return fmt.Errorf("授权接口返回了非成功业务码")
+		}
+	}
+	if text, exists := payload["statusText"]; exists {
+		if s, ok := text.(string); ok && strings.EqualFold(s, "SUCCESS") {
+			hasSuccess = true
+		} else if ok {
+			return fmt.Errorf("授权接口未报告成功")
+		}
+	}
+	if success, exists := payload["success"]; exists {
+		if success != true {
+			return fmt.Errorf("授权接口未报告成功")
+		}
+		hasSuccess = true
+	}
+	if !hasSuccess {
+		return fmt.Errorf("授权接口 JSON 缺少明确的成功状态")
+	}
+	return nil
+}
+
+// Bearer-token syntax; do not impose JWT structure on opaque devUC tokens.
+var bearerTokenPattern = regexp.MustCompile(`^[A-Za-z0-9._~+/-]+=*$`)
+
+func validBearerToken(token string) bool {
+	if !bearerTokenPattern.MatchString(token) {
+		return false
+	}
+	switch strings.ToLower(token) {
+	case "null", "nil", "undefined", "true", "false", "error", "unauthorized", "forbidden", "pending", "authorization_pending", "access_denied":
+		return false
+	}
+	return true
+}
+
+func extractToken(raw []byte) (string, error) {
+	token, err := authResponseString(raw)
+	if err != nil || token == "" {
+		return "", err
+	}
+	if !validBearerToken(token) {
+		return "", fmt.Errorf("授权接口未返回格式有效的 token")
+	}
+	return token, nil
+}
+
+func validAuthorizeURL(value string) bool {
+	if strings.IndexFunc(value, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
+		return false
+	}
+	u, err := url.Parse(value)
+	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != "" && u.User == nil
+}
+```
+
+---
+
+## `cli/internal/cli/codespec.go`
+
+```go
+package cli
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"mime"
+	"net/http"
+	"net/url"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+)
+
+func runCodespec(rt *Runtime, args []string) error {
+	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" || hasHelp(args[1:]) {
+		codespecHelp()
+		return nil
+	}
+	switch args[0] {
+	case "infos":
+		return runCodespecInfos(rt, args[1:])
+	case "get":
+		return runCodespecGet(rt, args[1:])
+	default:
+		return fmt.Errorf("未知 codespec 子命令: %s", args[0])
+	}
+}
+
+func codespecHelp() {
+	plainHelp(`coreinsight-cli codespec - 代码仓 spec 文档
+
+用法:
+  coreinsight-cli codespec infos --url <git-url> [--format table|json]
+  coreinsight-cli codespec get --url <git-url> --branch <branch> [--commit_id <id>] [--output_path <目录>]
+
+参数:
+  --url <git-url>        代码仓 git URL（必填）
+  --branch <branch>      目标分支；下载时必填
+  --commit_id <id>       目标提交，默认服务端最新
+  --output_path <dir>    ZIP 保存目录，默认当前工作目录
+  --format <table|json>  infos 输出格式，默认 table
+`)
+}
+
+func runCodespecInfos(rt *Runtime, args []string) error {
+	fs := newFS("codespec infos")
+	var repoURL, format string
+	fs.StringVar(&repoURL, "url", "", "代码仓 git URL")
+	fs.StringVar(&format, "format", "table", "输出格式")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if err := required("url", repoURL); err != nil {
+		return err
+	}
+	data, err := fetchSpecAvailability(rt, repoURL, "", "")
+	if err != nil {
+		return err
+	}
+	branches, _ := data["available_branches"].([]interface{})
+	if strings.EqualFold(format, "json") {
+		result := map[string]interface{}{
+			"repo_url":           repoURL,
+			"total":              len(branches),
+			"available_branches": branches,
+		}
+		success(requestID(), result)
+		return nil
+	}
+	rows := make([][]string, 0, len(branches))
+	for _, item := range branches {
+		m, _ := item.(map[string]interface{})
+		rows = append(rows, []string{
+			scalarString(m["branch"]),
+			scalarString(m["source_type"]),
+			scalarString(m["commit_id"]),
+			scalarString(m["workspace_id"]),
+			scalarString(m["codewiki_project_id"]),
+		})
+	}
+	printTable([]string{"BRANCH", "SOURCE_TYPE", "COMMIT_ID", "WORKSPACE_ID", "CODEWIKI_PROJECT_ID"}, rows)
+	return nil
+}
+
+func runCodespecGet(rt *Runtime, args []string) error {
+	fs := newFS("codespec get")
+	var repoURL, branch, commitID, outputPath string
+	fs.StringVar(&repoURL, "url", "", "代码仓 git URL")
+	fs.StringVar(&branch, "branch", "", "目标分支")
+	fs.StringVar(&commitID, "commit_id", "", "目标提交")
+	fs.StringVar(&outputPath, "output_path", "", "ZIP 保存目录")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if err := required("url", repoURL); err != nil {
+		return err
+	}
+
+	data, err := fetchSpecAvailability(rt, repoURL, branch, commitID)
+	if err != nil {
+		return err
+	}
+	branches, _ := data["available_branches"].([]interface{})
+	names := branchNames(branches)
+	if strings.TrimSpace(branch) == "" {
+		return fmt.Errorf("缺少 --branch，可选分支：%s", strings.Join(names, ", "))
+	}
+
+	rec := findBranch(branches, branch)
+	if rec == nil {
+		return fmt.Errorf("分支 %s 无可用 spec 文档，可选分支：%s", branch, strings.Join(names, ", "))
+	}
+
+	body := map[string]interface{}{}
+	codewikiID := strings.TrimSpace(scalarString(rec["codewiki_project_id"]))
+	workspaceID := strings.TrimSpace(scalarString(rec["workspace_id"]))
+	if codewikiID != "" {
+		body["codewiki_project_id"] = codewikiID
+		if rt.Session != nil {
+			if employeeID := rt.Session.callerID(); employeeID != "" {
+				body["employee_id"] = employeeID
+			}
+		}
+	} else if workspaceID != "" {
+		body["workspace_id"] = workspaceID
+	} else {
+		body["repo_url"] = repoURL
+		body["branch"] = branch
+		if commitID != "" {
+			body["commit_id"] = commitID
+		}
+	}
+
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequest(http.MethodPost, rt.ChatServer+"/knowledgeCenter/codebase/download", bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/zip, application/octet-stream")
+	rt.addSessionAuth(req)
+	if rt.Debug {
+		fmt.Fprintf(os.Stderr, "[debug] body: %s\n", raw)
+	}
+	resp, err := rt.httpClient().Do(req)
+	if err != nil {
+		return emitReqErr(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return emitBackendErr(fmt.Errorf("下载失败: HTTP %s: %s", resp.Status, strings.TrimSpace(string(msg))), nil)
+	}
+
+	outDir, err := resolveOutputDir(outputPath)
+	if err != nil {
+		return fmt.Errorf("准备输出目录失败: %w", err)
+	}
+	name := specArchiveName(resp, repoURL, branch)
+	dst := filepath.Join(outDir, filepath.Base(name))
+	f, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	hasher := sha256.New()
+	n, copyErr := io.Copy(io.MultiWriter(f, hasher), resp.Body)
+	closeErr := f.Close()
+	if copyErr != nil {
+		return copyErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	abs, _ := filepath.Abs(dst)
+	sourceType := scalarString(rec["source_type"])
+	success(requestID(), map[string]interface{}{
+		"repo_url":    repoURL,
+		"branch":      branch,
+		"source_type": sourceType,
+		"path":        abs,
+		"bytes":       n,
+		"sha256":      hex.EncodeToString(hasher.Sum(nil)),
+	})
+	return nil
+}
+
+func fetchSpecAvailability(rt *Runtime, repoURL, branch, commitID string) (map[string]interface{}, error) {
+	body := map[string]interface{}{"repo_url": strings.TrimSpace(repoURL)}
+	if strings.TrimSpace(branch) != "" {
+		body["branch"] = strings.TrimSpace(branch)
+	}
+	if strings.TrimSpace(commitID) != "" {
+		body["commit_id"] = strings.TrimSpace(commitID)
+	}
+	resp, payload, err := rt.doJSON("POST", rt.ChatServer+"/knowledgeCenter/codebase/spec/availability", body, true)
+	if err != nil {
+		return nil, emitReqErr(err)
+	}
+	if err := backendOK(resp, payload); err != nil {
+		return nil, emitBackendErr(err, payload)
+	}
+	data, _ := dataField(payload).(map[string]interface{})
+	if data == nil {
+		return nil, emitBackendErr(fmt.Errorf("spec availability 接口未返回 data"), payload)
+	}
+	return data, nil
+}
+
+func branchNames(branches []interface{}) []string {
+	names := make([]string, 0, len(branches))
+	for _, item := range branches {
+		m, _ := item.(map[string]interface{})
+		if name := strings.TrimSpace(scalarString(m["branch"])); name != "" {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+func findBranch(branches []interface{}, branch string) map[string]interface{} {
+	for _, item := range branches {
+		m, _ := item.(map[string]interface{})
+		if scalarString(m["branch"]) == branch {
+			return m
+		}
+	}
+	return nil
+}
+
+func specArchiveName(resp *http.Response, repoURL, branch string) string {
+	if cd := resp.Header.Get("Content-Disposition"); cd != "" {
+		if _, params, err := mime.ParseMediaType(cd); err == nil {
+			if name := strings.TrimSpace(params["filename"]); name != "" {
+				return filepath.Base(name)
+			}
+		}
+	}
+	repoName := "codebase"
+	if u, err := url.Parse(repoURL); err == nil {
+		if base := strings.TrimSuffix(path.Base(strings.TrimRight(u.Path, "/")), ".git"); base != "" && base != "/" && base != "." {
+			repoName = base
+		}
+	}
+	return fmt.Sprintf("%s-%s.zip", repoName, safeFileToken(branch))
+}
+
+func safeFileToken(v string) string {
+	v = strings.TrimSpace(v)
+	v = strings.NewReplacer("/", "_", "\\", "_", ":", "_", "*", "_", "?", "_", "\"", "_", "<", "_", ">", "_", "|", "_").Replace(v)
+	if v == "" {
+		return "unknown"
+	}
+	return v
+}
+```
